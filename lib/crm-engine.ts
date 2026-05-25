@@ -54,6 +54,7 @@ export function createApplication(
     emailContent: payload.emailContent,
     notes: payload.notes ?? "",
     status: "draft",
+    appType: payload.appType ?? "job",
     dateApplied: null,
     lastContacted: null,
     followUpDue: null,

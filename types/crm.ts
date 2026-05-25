@@ -8,6 +8,8 @@ export type ApplicationStatus =
   | "rejected"
   | "no_response";
 
+export type AppType = "job" | "internship";   // NEW — tag every application
+
 export type ReplyClassification = "positive" | "neutral" | "rejection";
 
 export type NextAction =
@@ -25,16 +27,61 @@ export interface Application {
   contactName: string;
   email: string;
   status: ApplicationStatus;
-  dateApplied: string | null;       // ISO timestamp
-  lastContacted: string | null;     // ISO timestamp
-  followUpDue: string | null;       // ISO timestamp (+5–7 days from lastContacted)
-  followUpCount: number;            // 0 | 1 | 2
+  appType: AppType;                  // "job" | "internship"
+  dateApplied: string | null;
+  lastContacted: string | null;
+  followUpDue: string | null;
+  followUpCount: number;
   emailContent: string;
   notes: string;
   replyContent?: string;
   replyClassification?: ReplyClassification;
-  createdAt: string;                // ISO timestamp
-  updatedAt: string;                // ISO timestamp
+  createdAt: string;
+  updatedAt: string;
+}
+
+// ─── Project / Professor Outreach ──────────────────────────────────────────
+
+export type ProjectStatus =
+  | "idea_pending"      // waiting for user to choose an idea
+  | "abstract_pending"  // idea chosen, abstract not yet generated
+  | "abstract_ready"    // abstract generated, ready to send
+  | "professors_found"  // professors found, emails drafted
+  | "sent"              // emails sent to professors
+  | "replied";          // at least one professor replied
+
+export interface ProjectIdea {
+  title: string;
+  summary: string;          // 2-3 sentence description
+  inspiration: string;      // real project/paper it is inspired by
+  novelty: string;          // what makes it new
+}
+
+export interface Professor {
+  name: string;
+  college: string;
+  department: string;
+  email: string;
+  researchAreas: string;
+  profileUrl: string;
+  emailSource: string;
+  emailContent?: string;    // personalised draft
+  sent?: boolean;
+}
+
+export interface ProjectRecord {
+  id: string;
+  domains: string[];
+  userAbstractInput: string;    // optional user-supplied abstract/description
+  ideas: ProjectIdea[];
+  selectedIdeaIndex: number | null;
+  abstract: string;             // generated full abstract
+  abstractPdfBase64: string;    // PDF as base64
+  colleges: string[];
+  professors: Professor[];
+  status: ProjectStatus;
+  createdAt: string;
+  updatedAt: string;
 }
 
 // ─── API Payloads ──────────────────────────────────────────────────────────
@@ -46,6 +93,7 @@ export interface CreateApplicationPayload {
   email: string;
   emailContent: string;
   notes?: string;
+  appType?: AppType;
 }
 
 export interface UpdateStatusPayload {
@@ -96,7 +144,7 @@ export interface StatusInsights {
   interview: number;
   rejected: number;
   no_response: number;
-  responseRate: number;           // %
+  responseRate: number;
   pendingFollowUps: number;
   highPriorityLeads: Application[];
 }

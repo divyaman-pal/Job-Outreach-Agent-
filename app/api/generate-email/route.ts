@@ -1,11 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
-import { generateOutreachEmail } from "@/lib/ai-client";
+import { generateOutreachEmail, type JobType } from "@/lib/ai-client";
 import { createApplication } from "@/lib/crm-engine";
 import type { GenerateEmailPayload } from "@/types/crm";
 
 export async function POST(req: NextRequest) {
   try {
-    const body: GenerateEmailPayload = await req.json();
+    const body: GenerateEmailPayload & { jobType?: JobType } = await req.json();
 
     if (!body.anthropicKey || !body.company || !body.role || !body.resumeText) {
       return NextResponse.json(
@@ -21,9 +21,9 @@ export async function POST(req: NextRequest) {
       role: body.role,
       contactName: body.contactName,
       jobDescription: body.jobDescription,
+      jobType: body.jobType ?? "fulltime",
     });
 
-    // Create draft application record
     const application = createApplication({
       company: body.company,
       role: body.role,

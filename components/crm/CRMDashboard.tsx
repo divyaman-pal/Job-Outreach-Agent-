@@ -32,35 +32,43 @@ import type {
 } from "@/types/crm";
 
 const STATUS_FILTERS: { label: string; value: ApplicationStatus | "all" }[] = [
-  { label: "All", value: "all" },
-  { label: "Draft", value: "draft" },
-  { label: "Sent", value: "sent" },
-  { label: "Replied", value: "replied" },
-  { label: "Interview", value: "interview" },
+  { label: "All",         value: "all"         },
+  { label: "Draft",       value: "draft"       },
+  { label: "Sent",        value: "sent"        },
+  { label: "Replied",     value: "replied"     },
+  { label: "Interview",   value: "interview"   },
   { label: "No Response", value: "no_response" },
-  { label: "Rejected", value: "rejected" },
+  { label: "Rejected",    value: "rejected"    },
 ];
 
 export function CRMDashboard({
   resumeText,
+  resumeBase64,
+  resumeFilename,
   apiKey,
+  gmailUser,
+  appPassword,
 }: {
   resumeText: string;
+  resumeBase64: string;
+  resumeFilename: string;
   apiKey: string;
+  gmailUser: string;
+  appPassword: string;
 }) {
-  const [apps, setApps] = useState<Application[]>([]);
+  const [apps, setApps]           = useState<Application[]>([]);
   const [dashboard, setDashboard] = useState<CRMDashboardOutput | null>(null);
   const [followUpEmails, setFollowUpEmails] = useState<Record<string, string>>({});
-  const [filter, setFilter] = useState<ApplicationStatus | "all">("all");
-  const [search, setSearch] = useState("");
+  const [filter, setFilter]       = useState<ApplicationStatus | "all">("all");
+  const [search, setSearch]       = useState("");
   const [newFormOpen, setNewFormOpen] = useState(false);
-  const [loading, setLoading] = useState(false);
-  const [view, setView] = useState<"dashboard" | "list">("dashboard");
-  const [toastMsg, setToastMsg] = useState("");
+  const [loading, setLoading]     = useState(false);
+  const [view, setView]           = useState<"dashboard" | "list">("dashboard");
+  const [toastMsg, setToastMsg]   = useState("");
 
   const toast = (msg: string) => {
     setToastMsg(msg);
-    setTimeout(() => setToastMsg(""), 3000);
+    setTimeout(() => setToastMsg(""), 4000);
   };
 
   // Load from localStorage
@@ -75,7 +83,7 @@ export function CRMDashboard({
     setDashboard(buildDashboardOutput(updated));
   }, []);
 
-  // ── Filtered + searched list ─────────────────────────────────────────────
+  // ── Filtered + searched list ────────────────────────────────────────────
   const visible = apps.filter((a) => {
     const matchesFilter = filter === "all" || a.status === filter;
     const q = search.toLowerCase();
@@ -87,7 +95,7 @@ export function CRMDashboard({
     return matchesFilter && matchesSearch;
   });
 
-  // ── Handlers ──────────────────────────────────────────────────────────────
+  // ── Handlers ────────────────────────────────────────────────────────────
 
   const handleDelete = (id: string) => {
     const updated = deleteApplication(id);
@@ -95,10 +103,46 @@ export function CRMDashboard({
     toast("Application deleted.");
   };
 
+  /** Mark as sent locally (no actual email) */
   const handleMarkSent = (app: Application) => {
     const updated = upsertApplication(markAsSent(app));
     refresh(updated);
     toast(`Marked "${app.company}" as sent.`);
+  };
+
+  /** Send email via Gmail SMTP + mark as sent */
+  const handleSendEmail = async (app: Application) => {
+    if (!gmailUser || !appPassword) {
+      toast("⚠️ Enter your Gmail address and App Password in the Setup panel to send emails.");
+      return;
+    }
+    if (!app.email) {
+      toast("⚠️ This application has no recipient email address. Edit it first.");
+      return;
+    }
+    setLoading(true);
+    try {
+      const res = await fetch("/api/send-email", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          application: app,
+          senderEmail: gmailUser,
+          appPassword,
+          resumeBase64:   resumeBase64  || undefined,
+          resumeFilename: resumeFilename || undefined,
+        }),
+      });
+      const data = await res.json();
+      if (data.error) throw new Error(data.error);
+      const updated = upsertApplication(data.application);
+      refresh(updated);
+      toast(`✅ Email sent to ${app.email} (${app.company})!`);
+    } catch (e) {
+      toast(`❌ ${e instanceof Error ? e.message : "Send failed"}`);
+    } finally {
+      setLoading(false);
+    }
   };
 
   const handleLogReply = async (app: Application, replyContent: string) => {
@@ -122,9 +166,7 @@ export function CRMDashboard({
       if (data.error) throw new Error(data.error);
       const updated = upsertApplication(data.application);
       refresh(updated);
-      toast(
-        `Reply classified as "${data.analysis.classification}". Status updated.`
-      );
+      toast(`Reply classified as "${data.analysis.classification}". Status updated.`);
     } catch (e) {
       toast(`Error: ${e instanceof Error ? e.message : "Unknown error"}`);
     } finally {
@@ -142,10 +184,7 @@ export function CRMDashboard({
       const res = await fetch(`/api/applications/${app.id}/followup`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          anthropicKey: apiKey,
-          application: app,
-        }),
+        body: JSON.stringify({ anthropicKey: apiKey, application: app }),
       });
       const data = await res.json();
       if (data.error) throw new Error(data.error);
@@ -166,12 +205,8 @@ export function CRMDashboard({
   };
 
   const handleAIGenerate = async (form: {
-    company: string;
-    role: string;
-    contactName: string;
-    email: string;
-    jobDescription: string;
-    notes: string;
+    company: string; role: string; contactName: string;
+    email: string; jobDescription: string; notes: string;
   }) => {
     const res = await fetch("/api/generate-email", {
       method: "POST",
@@ -187,24 +222,15 @@ export function CRMDashboard({
     });
     const data = await res.json();
     if (data.error) throw new Error(data.error);
-
-    const app: Application = {
-      ...data.application,
-      email: form.email,
-      notes: form.notes,
-    };
+    const app: Application = { ...data.application, email: form.email, notes: form.notes };
     const updated = upsertApplication(app);
     refresh(updated);
     toast(`Email generated for ${form.company}. Status: Draft.`);
   };
 
   const handleManualAdd = (form: {
-    company: string;
-    role: string;
-    contactName: string;
-    email: string;
-    emailContent: string;
-    notes: string;
+    company: string; role: string; contactName: string;
+    email: string; emailContent: string; notes: string;
   }) => {
     const app = createApplication(form);
     const updated = upsertApplication(app);
@@ -233,9 +259,7 @@ export function CRMDashboard({
           <button
             onClick={() => setView("dashboard")}
             className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm transition-colors ${
-              view === "dashboard"
-                ? "bg-violet-600 text-white"
-                : "text-zinc-400 hover:text-white"
+              view === "dashboard" ? "bg-violet-600 text-white" : "text-zinc-400 hover:text-white"
             }`}
           >
             <LayoutDashboard size={14} />
@@ -244,9 +268,7 @@ export function CRMDashboard({
           <button
             onClick={() => setView("list")}
             className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm transition-colors ${
-              view === "list"
-                ? "bg-zinc-700 text-white"
-                : "text-zinc-400 hover:text-white"
+              view === "list" ? "bg-zinc-700 text-white" : "text-zinc-400 hover:text-white"
             }`}
           >
             <List size={14} />
@@ -260,9 +282,7 @@ export function CRMDashboard({
         </div>
 
         <div className="flex items-center gap-2">
-          {loading && (
-            <Loader2 size={16} className="text-violet-400 animate-spin" />
-          )}
+          {loading && <Loader2 size={16} className="text-violet-400 animate-spin" />}
           <button
             onClick={() => setNewFormOpen(true)}
             className="flex items-center gap-1.5 px-4 py-2 bg-violet-600 hover:bg-violet-500 text-white text-sm font-medium rounded-lg transition-colors"
@@ -273,7 +293,7 @@ export function CRMDashboard({
         </div>
       </div>
 
-      {/* Dashboard View */}
+      {/* ── Dashboard View ──────────────────────────────────────────────── */}
       {view === "dashboard" && dashboard && (
         <div className="space-y-5">
           <InsightsPanel insights={dashboard.insights} />
@@ -282,7 +302,6 @@ export function CRMDashboard({
             onGenerateFollowUp={handleGenerateFollowUpById}
           />
 
-          {/* Suggested Actions Summary */}
           {dashboard.suggestedActions.length > 0 && (
             <div className="bg-zinc-900/80 border border-zinc-800 rounded-2xl p-5">
               <h3 className="font-semibold text-white text-sm mb-3 flex items-center gap-2">
@@ -291,19 +310,10 @@ export function CRMDashboard({
               </h3>
               <div className="space-y-1.5">
                 {dashboard.suggestedActions.slice(0, 6).map((sa) => (
-                  <div
-                    key={sa.applicationId}
-                    className="flex items-center gap-3 text-sm bg-zinc-800/40 rounded-lg px-3 py-2"
-                  >
-                    <span className="font-medium text-white w-28 truncate">
-                      {sa.company}
-                    </span>
-                    <span className="text-zinc-400 text-xs flex-1">
-                      {sa.role}
-                    </span>
-                    <span className="text-violet-400 font-medium text-xs">
-                      {sa.action}
-                    </span>
+                  <div key={sa.applicationId} className="flex items-center gap-3 text-sm bg-zinc-800/40 rounded-lg px-3 py-2">
+                    <span className="font-medium text-white w-28 truncate">{sa.company}</span>
+                    <span className="text-zinc-400 text-xs flex-1">{sa.role}</span>
+                    <span className="text-violet-400 font-medium text-xs">{sa.action}</span>
                   </div>
                 ))}
               </div>
@@ -316,10 +326,7 @@ export function CRMDashboard({
               <p className="text-base">No applications yet.</p>
               <p className="text-sm mt-1">
                 Click{" "}
-                <button
-                  className="text-violet-400 underline"
-                  onClick={() => setNewFormOpen(true)}
-                >
+                <button className="text-violet-400 underline" onClick={() => setNewFormOpen(true)}>
                   New Application
                 </button>{" "}
                 to get started.
@@ -329,16 +336,12 @@ export function CRMDashboard({
         </div>
       )}
 
-      {/* List View */}
+      {/* ── List View ────────────────────────────────────────────────────── */}
       {view === "list" && (
         <div className="space-y-4">
-          {/* Filter + Search */}
           <div className="flex flex-wrap gap-2 items-center">
             <div className="relative flex-1 min-w-48">
-              <Search
-                size={14}
-                className="absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500"
-              />
+              <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500" />
               <input
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
@@ -380,10 +383,17 @@ export function CRMDashboard({
                   nextAction={actionMap[app.id]?.action}
                   actionReason={actionMap[app.id]?.reason}
                   followUpEmail={followUpEmails[app.id]}
+                  gmailReady={!!gmailUser && !!appPassword}
                   onDelete={handleDelete}
                   onMarkSent={handleMarkSent}
+                  onSendEmail={handleSendEmail}
                   onLogReply={handleLogReply}
                   onGenerateFollowUp={handleGenerateFollowUp}
+                  onStatusChange={(app, status) => {
+                    const updated = { ...app, status, updatedAt: new Date().toISOString() };
+                    const list = upsertApplication(updated);
+                    refresh(list);
+                  }}
                 />
               ))}
             </div>

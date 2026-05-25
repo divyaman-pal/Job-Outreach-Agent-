@@ -1,454 +1,411 @@
 "use client";
 
-import { useState, useRef, useCallback } from "react";
-import {
-  Zap,
-  Upload,
-  Key,
-  ChevronDown,
-  ChevronUp,
-  Loader2,
-  CheckCircle,
-  Briefcase,
-  Brain,
-  Search,
-  X,
-} from "lucide-react";
-import { CRMDashboard } from "@/components/crm/CRMDashboard";
-import { createApplication, markAsSent } from "@/lib/crm-engine";
-import { upsertApplication } from "@/lib/storage";
-import type { Application } from "@/types/crm";
+import { useState, useEffect, useCallback, useRef } from "react";
+import { Loader2 } from "lucide-react";
 
-// ─── Resume Parser ─────────────────────────────────────────────────────────
+import { Sidebar, type TabId }   from "@/components/layout/Sidebar";
+import { OverviewTab }            from "@/components/tabs/OverviewTab";
+import { ApplicationsTab }        from "@/components/tabs/ApplicationsTab";
+import { FollowUpsTab }           from "@/components/tabs/FollowUpsTab";
+import { SearchTab }              from "@/components/tabs/SearchTab";
+import { SettingsTab }            from "@/components/tabs/SettingsTab";
+import { ProjectsTab }            from "@/components/tabs/ProjectsTab";
+import { ProjectTrackerTab }      from "@/components/tabs/ProjectTrackerTab";
+import { NewApplicationForm }     from "@/components/crm/NewApplicationForm";
 
-async function parseResumeFile(file: File): Promise<string> {
-  const text = await file.text();
-  return text.slice(0, 8000);
-}
+import { loadApplications, loadProjects, upsertApplication, deleteApplication } from "@/lib/storage";
+import { createApplication, markAsSent, buildDashboardOutput, now } from "@/lib/crm-engine";
+import type {
+  Application, ApplicationStatus, AppType,
+  CRMDashboardOutput, NextAction,
+} from "@/types/crm";
+import type { JobLead, JobType } from "@/lib/ai-client";
+import type { InboxReply }       from "@/app/api/check-inbox/route";
 
-// ─── Lead Card ──────────────────────────────────────────────────────────────
-
-interface Lead {
-  company: string;
-  role: string;
-  contactName: string;
-  email: string;
-  reason: string;
-}
-
-function LeadCard({
-  lead,
-  onAdd,
-}: {
-  lead: Lead;
-  onAdd: (lead: Lead) => void;
-}) {
-  return (
-    <div className="bg-zinc-800/60 border border-zinc-700/60 rounded-xl p-4 flex items-start justify-between gap-3">
-      <div className="flex-1 min-w-0">
-        <div className="flex items-center gap-2">
-          <span className="font-semibold text-white text-sm">{lead.company}</span>
-        </div>
-        <p className="text-xs text-zinc-400 mt-0.5">{lead.role}</p>
-        <p className="text-xs text-zinc-500 mt-1">{lead.reason}</p>
-        <p className="text-xs text-zinc-600 mt-0.5">
-          {lead.contactName} · {lead.email}
-        </p>
-      </div>
-      <button
-        onClick={() => onAdd(lead)}
-        className="shrink-0 px-3 py-1.5 bg-violet-600/80 hover:bg-violet-500 text-white text-xs font-medium rounded-lg transition-colors"
-      >
-        Add
-      </button>
-    </div>
-  );
-}
-
-// ─── Main Page ─────────────────────────────────────────────────────────────
+const TAB_LABELS: Record<TabId, string> = {
+  overview:           "Overview",
+  jobs:               "Job Applications",
+  internships:        "Internship Applications",
+  "find-jobs":        "Find Jobs",
+  "find-internships": "Find Internships",
+  projects:           "New Project",
+  "project-tracker":  "Project Tracker",
+  followups:          "Follow-ups",
+  settings:           "Settings",
+};
 
 export default function Home() {
-  // Config state
-  const [resumeText, setResumeText] = useState("");
+  // ── Config ───────────────────────────────────────────────────────────────
+  const [resumeText,     setResumeText]     = useState("");
+  const [resumeBase64,   setResumeBase64]   = useState("");
   const [resumeFilename, setResumeFilename] = useState("");
-  const [apiKey, setApiKey] = useState("");
-  const [configOpen, setConfigOpen] = useState(true);
-  const fileRef = useRef<HTMLInputElement>(null);
+  const [resumeChars,    setResumeChars]    = useState(0);
+  const [parsing,        setParsing]        = useState(false);
+  const [apiKey,         setApiKey]         = useState("");
+  const [gmailUser,      setGmailUser]      = useState("");
+  const [appPassword,    setAppPassword]    = useState("");
+  const [tavilyKey,      setTavilyKey]      = useState("");
 
-  // Lead finder state
-  const [leads, setLeads] = useState<Lead[]>([]);
-  const [findingLeads, setFindingLeads] = useState(false);
-  const [leadsOpen, setLeadsOpen] = useState(false);
+  // ── CRM ──────────────────────────────────────────────────────────────────
+  const [apps,           setApps]           = useState<Application[]>([]);
+  const [dashboard,      setDashboard]      = useState<CRMDashboardOutput | null>(null);
+  const [followUpEmails, setFollowUpEmails] = useState<Record<string, string>>({});
+  const [newFormOpen,    setNewFormOpen]    = useState(false);
+  const [newFormType,    setNewFormType]    = useState<AppType>("job");
+  const [loading,        setLoading]        = useState(false);
 
-  // CRM refresh trigger
-  const [crmKey, setCrmKey] = useState(0);
-  const refreshCrm = () => setCrmKey((k) => k + 1);
+  // ── UI ───────────────────────────────────────────────────────────────────
+  const [activeTab,         setActiveTab]         = useState<TabId>("settings");
+  const [sidebarCollapsed,  setSidebarCollapsed]  = useState(false);
+  const [toast,             setToast]             = useState("");
+  const autoCheckRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
-  // Toast
-  const [toast, setToast] = useState("");
-  const showToast = (msg: string) => {
+  const showToast = useCallback((msg: string) => {
     setToast(msg);
-    setTimeout(() => setToast(""), 3000);
-  };
-
-  // ── Resume Upload ─────────────────────────────────────────────────────────
-  const handleFile = useCallback(async (file: File) => {
-    try {
-      const text = await parseResumeFile(file);
-      setResumeText(text);
-      setResumeFilename(file.name);
-      showToast(`✅ Resume loaded: ${file.name}`);
-    } catch {
-      showToast("❌ Failed to parse resume.");
-    }
+    setTimeout(() => setToast(""), 4500);
   }, []);
 
-  const onFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (file) handleFile(file);
-  };
+  useEffect(() => {
+    const loaded = loadApplications();
+    setApps(loaded);
+    setDashboard(buildDashboardOutput(loaded));
+    if (loaded.length > 0) setActiveTab("overview");
+  }, []);
 
-  const onDrop = (e: React.DragEvent) => {
-    e.preventDefault();
-    const file = e.dataTransfer.files?.[0];
-    if (file) handleFile(file);
-  };
+  const refresh = useCallback((updated: Application[]) => {
+    setApps(updated);
+    setDashboard(buildDashboardOutput(updated));
+  }, []);
 
-  // ── Find Leads ───────────────────────────────────────────────────────────
-  const handleFindLeads = async () => {
-    if (!apiKey || !resumeText) {
-      showToast("⚠️ Upload resume and enter API key first.");
-      return;
-    }
-    setFindingLeads(true);
-    setLeadsOpen(true);
+  // Auto inbox poll every 5 min when Gmail is set
+  useEffect(() => {
+    if (!gmailUser || !appPassword) return;
+    autoCheckRef.current = setInterval(() => handleCheckInbox().catch(() => {}), 5 * 60 * 1000);
+    return () => { if (autoCheckRef.current) clearInterval(autoCheckRef.current); };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [gmailUser, appPassword, apps]);
+
+  // ── Resume ────────────────────────────────────────────────────────────────
+  const handleResumeUpload = useCallback(async (file: File) => {
+    setParsing(true);
     try {
-      const res = await fetch("/api/find-leads", {
+      const form = new FormData();
+      form.append("file", file);
+      const res  = await fetch("/api/parse-resume", { method: "POST", body: form });
+      const data = await res.json();
+      if (data.error) throw new Error(data.error);
+      setResumeText(data.text);
+      setResumeFilename(data.filename);
+      setResumeChars(data.chars);
+      const reader = new FileReader();
+      reader.onload = () => setResumeBase64((reader.result as string).split(",")[1] ?? "");
+      reader.readAsDataURL(file);
+      showToast(`Resume parsed: ${data.chars.toLocaleString()} chars extracted`);
+    } catch (e) { showToast(`${e instanceof Error ? e.message : "Parse failed"}`); }
+    finally     { setParsing(false); }
+  }, [showToast]);
+
+  // ── CRM handlers ──────────────────────────────────────────────────────────
+  const handleDelete      = (id: string)     => { refresh(deleteApplication(id)); showToast("Deleted."); };
+  const handleMarkSent    = (app: Application) => { refresh(upsertApplication(markAsSent(app))); showToast(`${app.company} marked as sent.`); };
+  const handleStatusChange = (app: Application, status: ApplicationStatus) => {
+    refresh(upsertApplication({ ...app, status, updatedAt: now() }));
+    showToast(`${app.company} marked as ${status}.`);
+  };
+
+  const handleSendEmail = async (app: Application) => {
+    if (!gmailUser || !appPassword) { showToast("Add Gmail credentials in Settings."); return; }
+    if (!app.email) { showToast("No recipient email on this application."); return; }
+    setLoading(true);
+    try {
+      const res  = await fetch("/api/send-email", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ resumeText, anthropicKey: apiKey }),
+        body: JSON.stringify({ application: app, senderEmail: gmailUser, appPassword, resumeBase64: resumeBase64 || undefined, resumeFilename: resumeFilename || undefined }),
       });
       const data = await res.json();
       if (data.error) throw new Error(data.error);
-      setLeads(data.leads);
-      showToast(`Found ${data.leads.length} leads!`);
-    } catch (e) {
-      showToast(`Error: ${e instanceof Error ? e.message : "Unknown"}`);
-    } finally {
-      setFindingLeads(false);
-    }
+      refresh(upsertApplication(data.application));
+      showToast(`Email sent to ${app.email}`);
+    } catch (e) { showToast(`${e instanceof Error ? e.message : "Send failed"}`); }
+    finally     { setLoading(false); }
   };
 
-  // ── Add Lead as Draft Application ────────────────────────────────────────
-  const handleAddLead = async (lead: Lead) => {
-    if (!apiKey) {
-      showToast("⚠️ Enter API key to generate email.");
-      return;
-    }
+  const handleLogReply = async (app: Application, replyContent: string) => {
+    if (!apiKey) { showToast("Add API key in Settings to analyze replies."); return; }
+    setLoading(true);
     try {
-      const res = await fetch("/api/generate-email", {
+      const res  = await fetch(`/api/applications/${app.id}/reply`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          anthropicKey: apiKey,
-          resumeText,
-          company: lead.company,
-          role: lead.role,
-          contactName: lead.contactName,
-        }),
+        body: JSON.stringify({ applicationId: app.id, replyContent, anthropicKey: apiKey, application: app }),
       });
       const data = await res.json();
       if (data.error) throw new Error(data.error);
-      const app: Application = { ...data.application, email: lead.email };
-      upsertApplication(app);
-      refreshCrm();
-      showToast(`✅ Draft created for ${lead.company}`);
-    } catch (e) {
-      // Fallback: create manual draft
-      const app = createApplication({
-        company: lead.company,
-        role: lead.role,
-        contactName: lead.contactName,
-        email: lead.email,
-        emailContent: `[Draft for ${lead.role} at ${lead.company}]`,
-      });
-      upsertApplication(app);
-      refreshCrm();
-      showToast(`Draft added for ${lead.company} (no email generated).`);
-    }
+      refresh(upsertApplication(data.application));
+      showToast(`Reply classified as "${data.analysis.classification}"`);
+    } catch (e) { showToast(`${e instanceof Error ? e.message : "Error"}`); }
+    finally     { setLoading(false); }
   };
 
-  const configReady = !!resumeText && !!apiKey;
+  const handleAnalyzeReply = async (applicationId: string, replyContent: string) => {
+    const app = apps.find(a => a.id === applicationId);
+    if (app) await handleLogReply(app, replyContent);
+  };
+
+  const handleGenerateFollowUp = async (app: Application) => {
+    if (!apiKey) { showToast("Add API key in Settings."); return; }
+    setLoading(true);
+    try {
+      const res  = await fetch(`/api/applications/${app.id}/followup`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ anthropicKey: apiKey, application: app }),
+      });
+      const data = await res.json();
+      if (data.error) throw new Error(data.error);
+      setFollowUpEmails(prev => ({ ...prev, [app.id]: data.followUpEmail }));
+      refresh(upsertApplication(data.application));
+      showToast(`Follow-up generated for ${app.company}`);
+    } catch (e) { showToast(`${e instanceof Error ? e.message : "Error"}`); }
+    finally     { setLoading(false); }
+  };
+
+  const handleGenerateFollowUpById = (id: string) => {
+    const app = apps.find(a => a.id === id);
+    if (app) handleGenerateFollowUp(app);
+  };
+
+  const handleCheckInbox = useCallback(async (): Promise<InboxReply[]> => {
+    if (!gmailUser || !appPassword) return [];
+    const res  = await fetch("/api/check-inbox", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ gmailUser, appPassword, applications: apps }),
+    });
+    const data = await res.json();
+    if (data.error) throw new Error(data.error);
+    return (data.replies ?? []) as InboxReply[];
+  }, [gmailUser, appPassword, apps]);
+
+  const handleAIGenerate = async (form: {
+    company: string; role: string; contactName: string; email: string;
+    jobDescription: string; notes: string;
+  }) => {
+    const res  = await fetch("/api/generate-email", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        anthropicKey: apiKey, resumeText,
+        jobType: newFormType === "internship" ? "internship" : "fulltime",
+        ...form,
+      }),
+    });
+    const data = await res.json();
+    if (data.error) throw new Error(data.error);
+    const app: Application = { ...data.application, email: form.email, notes: form.notes, appType: newFormType };
+    refresh(upsertApplication(app));
+    showToast(`Email generated for ${form.company}`);
+  };
+
+  const handleManualAdd = (form: {
+    company: string; role: string; contactName: string; email: string;
+    emailContent: string; notes: string;
+  }) => {
+    const app = createApplication({ ...form, appType: newFormType });
+    refresh(upsertApplication(app));
+    showToast(`Application for ${form.company} added`);
+  };
+
+  const handleLeadAdded = useCallback((lead: JobLead & { application?: Application; emailContent?: string }, appType: AppType) => {
+    const app = lead.application
+      ? { ...lead.application, appType }
+      : createApplication({
+          company: lead.company, role: lead.role,
+          contactName: lead.contactName, email: lead.email,
+          emailContent: lead.emailContent ?? "",
+          appType,
+        });
+    refresh(upsertApplication({ ...app, email: lead.email }));
+  }, [refresh]);
+
+  // ── Derived ───────────────────────────────────────────────────────────────
+  const actionMap: Record<string, { action: NextAction; reason: string }> = {};
+  dashboard?.suggestedActions.forEach(sa => { actionMap[sa.applicationId] = { action: sa.action, reason: sa.reason }; });
+
+  const jobApps       = apps.filter(a => (a.appType ?? "job") === "job");
+  const internApps    = apps.filter(a => a.appType === "internship");
+  const followUpDue   = dashboard?.followUpDecisions.filter(d => d.recommendation === "send").length ?? 0;
+  const seenCompanies = apps.map(a => a.company);
+  const projectCount  = loadProjects().length;
+
+  const gmailOk = !!gmailUser && !!appPassword;
+
+  const commonAppTabProps = {
+    actionMap, followUpEmails, gmailReady: gmailOk,
+    onDelete: handleDelete, onMarkSent: handleMarkSent,
+    onSendEmail: handleSendEmail, onLogReply: handleLogReply,
+    onGenerateFollowUp: handleGenerateFollowUp,
+    onStatusChange: handleStatusChange,
+  };
 
   return (
-    <div className="min-h-screen bg-zinc-950 text-white">
-      {/* Toast */}
+    <div className="flex h-screen bg-zinc-950 text-white overflow-hidden">
       {toast && (
-        <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-50 bg-zinc-800 border border-zinc-700 text-white text-sm px-5 py-2.5 rounded-full shadow-xl">
+        <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-50 bg-zinc-800 border border-zinc-700 text-white text-sm px-5 py-2.5 rounded-full shadow-2xl">
           {toast}
         </div>
       )}
 
-      {/* Header */}
-      <header className="border-b border-zinc-800/60 bg-zinc-950/80 backdrop-blur-sm sticky top-0 z-40">
-        <div className="max-w-5xl mx-auto px-4 py-3 flex items-center justify-between">
-          <div className="flex items-center gap-2.5">
-            <div className="w-7 h-7 bg-violet-600 rounded-lg flex items-center justify-center">
-              <Zap size={15} className="text-white" />
-            </div>
-            <div>
-              <h1 className="text-sm font-bold text-white leading-tight">
-                Job Outreach Agent
-              </h1>
-              <p className="text-xs text-zinc-500 leading-tight">
-                AI-powered CRM
-              </p>
-            </div>
-          </div>
-          <div className="flex items-center gap-3 text-xs text-zinc-500">
-            <span className="flex items-center gap-1">
-              <Brain size={12} className="text-violet-400" />
-              Powered by Claude
-            </span>
-            <span className="flex items-center gap-1">
-              <Briefcase size={12} className="text-zinc-400" />
-              Data stays in your browser
-            </span>
-          </div>
-        </div>
-      </header>
+      <Sidebar
+        active={activeTab}
+        onSelect={setActiveTab}
+        jobCount={jobApps.length}
+        internCount={internApps.length}
+        followUpCount={followUpDue}
+        projectCount={projectCount}
+        collapsed={sidebarCollapsed}
+        onCollapse={setSidebarCollapsed}
+      />
 
-      <main className="max-w-5xl mx-auto px-4 py-8 space-y-6">
-        {/* ── Config Panel ──────────────────────────────────────────────── */}
-        <div className="bg-zinc-900/70 border border-zinc-800 rounded-2xl overflow-hidden">
-          <button
-            onClick={() => setConfigOpen((v) => !v)}
-            className="w-full flex items-center justify-between px-5 py-4 hover:bg-zinc-800/30 transition-colors"
-          >
-            <div className="flex items-center gap-2.5">
-              {configReady ? (
-                <CheckCircle size={16} className="text-emerald-400" />
-              ) : (
-                <Key size={16} className="text-violet-400" />
-              )}
-              <span className="font-medium text-sm text-white">
-                {configReady ? "Configuration ✓" : "Setup — Resume & API Key"}
-              </span>
-              {configReady && (
-                <span className="text-xs text-zinc-500">
-                  {resumeFilename} · API key set
-                </span>
-              )}
-            </div>
-            {configOpen ? (
-              <ChevronUp size={16} className="text-zinc-400" />
-            ) : (
-              <ChevronDown size={16} className="text-zinc-400" />
+      <div className="flex-1 flex flex-col overflow-hidden">
+        {/* Header */}
+        <header className="border-b border-zinc-800 px-6 py-3.5 flex items-center justify-between shrink-0">
+          <div>
+            <h1 className="text-sm font-semibold text-white">{TAB_LABELS[activeTab]}</h1>
+            <p className="text-[11px] text-zinc-500 mt-0.5">
+              {activeTab === "overview"          && `${apps.length} total applications tracked`}
+              {activeTab === "jobs"               && `${jobApps.length} job applications`}
+              {activeTab === "internships"        && `${internApps.length} internship applications`}
+              {activeTab === "find-jobs"          && "Searching recently funded startups globally and in India"}
+              {activeTab === "find-internships"   && "Finding internship openings at startups"}
+              {activeTab === "projects"           && "Generate idea, write abstract, find professors, send emails"}
+              {activeTab === "project-tracker"    && `${projectCount} project${projectCount !== 1 ? "s" : ""} tracked`}
+              {activeTab === "followups"          && `${followUpDue} follow-ups overdue`}
+              {activeTab === "settings"           && "Configure resume, API keys, and Gmail"}
+            </p>
+          </div>
+          <div className="flex items-center gap-3">
+            {loading && <Loader2 size={15} className="text-violet-400 animate-spin" />}
+            {!resumeText && activeTab !== "settings" && (
+              <button onClick={() => setActiveTab("settings")} className="text-xs text-amber-400 bg-amber-500/10 border border-amber-500/20 px-3 py-1.5 rounded-lg hover:bg-amber-500/20 transition-colors">
+                Upload resume to start
+              </button>
             )}
-          </button>
-
-          {configOpen && (
-            <div className="px-5 pb-5 space-y-4 border-t border-zinc-800">
-              {/* Resume Drop Zone */}
-              <div>
-                <label className="block text-xs font-medium text-zinc-400 mb-2 mt-4">
-                  📄 Resume (PDF, DOCX, or TXT)
-                </label>
-                <div
-                  onDrop={onDrop}
-                  onDragOver={(e) => e.preventDefault()}
-                  onClick={() => fileRef.current?.click()}
-                  className="border-2 border-dashed border-zinc-700 hover:border-violet-500 rounded-xl p-6 text-center cursor-pointer transition-colors group"
-                >
-                  {resumeFilename ? (
-                    <div className="flex items-center justify-center gap-2">
-                      <CheckCircle
-                        size={16}
-                        className="text-emerald-400"
-                      />
-                      <span className="text-sm text-zinc-300">
-                        {resumeFilename}
-                      </span>
-                      <button
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setResumeText("");
-                          setResumeFilename("");
-                        }}
-                        className="text-zinc-500 hover:text-red-400 ml-1"
-                      >
-                        <X size={14} />
-                      </button>
-                    </div>
-                  ) : (
-                    <>
-                      <Upload
-                        size={24}
-                        className="mx-auto mb-2 text-zinc-500 group-hover:text-violet-400 transition-colors"
-                      />
-                      <p className="text-sm text-zinc-400">
-                        Drop your resume here or{" "}
-                        <span className="text-violet-400">click to browse</span>
-                      </p>
-                      <p className="text-xs text-zinc-600 mt-1">
-                        PDF · DOCX · TXT
-                      </p>
-                    </>
-                  )}
-                </div>
-                <input
-                  ref={fileRef}
-                  type="file"
-                  accept=".pdf,.docx,.txt,.doc"
-                  onChange={onFileChange}
-                  className="hidden"
-                />
-                {/* Manual paste fallback */}
-                {!resumeFilename && (
-                  <details className="mt-2">
-                    <summary className="text-xs text-zinc-500 cursor-pointer hover:text-zinc-300">
-                      Or paste resume text manually →
-                    </summary>
-                    <textarea
-                      value={resumeText}
-                      onChange={(e) => setResumeText(e.target.value)}
-                      placeholder="Paste your resume text here..."
-                      rows={6}
-                      className="mt-2 w-full bg-zinc-800 border border-zinc-700 rounded-xl px-3 py-2 text-xs text-zinc-300 placeholder-zinc-600 focus:outline-none focus:border-violet-500 resize-none font-mono"
-                    />
-                  </details>
-                )}
-              </div>
-
-              {/* API Key */}
-              <div>
-                <label className="block text-xs font-medium text-zinc-400 mb-2">
-                  🔑 Anthropic API Key
-                </label>
-                <input
-                  type="password"
-                  value={apiKey}
-                  onChange={(e) => setApiKey(e.target.value)}
-                  placeholder="sk-ant-..."
-                  className="w-full bg-zinc-800 border border-zinc-700 rounded-xl px-3 py-2 text-sm text-zinc-200 placeholder-zinc-500 focus:outline-none focus:border-violet-500"
-                />
-                <p className="text-xs text-zinc-600 mt-1">
-                  Get yours at{" "}
-                  <a
-                    href="https://console.anthropic.com"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="text-violet-400 hover:underline"
-                  >
-                    console.anthropic.com
-                  </a>{" "}
-                  · Never stored or sent to our servers.
-                </p>
-              </div>
-
-              {configReady && (
-                <div className="flex items-center gap-2 text-xs text-emerald-400 bg-emerald-500/10 border border-emerald-500/20 rounded-lg px-3 py-2">
-                  <CheckCircle size={13} />
-                  Ready! Use the CRM below to manage your applications.
-                </div>
-              )}
-            </div>
-          )}
-        </div>
-
-        {/* ── AI Lead Finder ───────────────────────────────────────────────── */}
-        <div className="bg-zinc-900/70 border border-zinc-800 rounded-2xl overflow-hidden">
-          <button
-            onClick={() => setLeadsOpen((v) => !v)}
-            className="w-full flex items-center justify-between px-5 py-4 hover:bg-zinc-800/30 transition-colors"
-          >
-            <div className="flex items-center gap-2.5">
-              <Search size={16} className="text-blue-400" />
-              <span className="font-medium text-sm text-white">
-                AI Lead Finder
-              </span>
-              <span className="text-xs text-zinc-500">
-                Discover job matches from your resume
-              </span>
-            </div>
-            <div className="flex items-center gap-2">
-              {leads.length > 0 && (
-                <span className="text-xs bg-blue-500/20 text-blue-400 border border-blue-500/30 px-2 py-0.5 rounded-full">
-                  {leads.length} leads
-                </span>
-              )}
-              {leadsOpen ? (
-                <ChevronUp size={16} className="text-zinc-400" />
-              ) : (
-                <ChevronDown size={16} className="text-zinc-400" />
-              )}
-            </div>
-          </button>
-
-          {leadsOpen && (
-            <div className="px-5 pb-5 border-t border-zinc-800">
-              <div className="flex items-center justify-between mt-4 mb-4">
-                <p className="text-sm text-zinc-400">
-                  Claude will analyze your resume and suggest 6 tailored job
-                  leads with contacts and draft emails.
-                </p>
-                <button
-                  onClick={handleFindLeads}
-                  disabled={findingLeads || !configReady}
-                  className="flex items-center gap-2 px-4 py-2 bg-blue-600 hover:bg-blue-500 disabled:opacity-40 disabled:cursor-not-allowed text-white text-sm font-medium rounded-lg transition-colors shrink-0 ml-4"
-                >
-                  {findingLeads ? (
-                    <Loader2 size={14} className="animate-spin" />
-                  ) : (
-                    <Search size={14} />
-                  )}
-                  {findingLeads ? "Searching..." : "Find Leads"}
-                </button>
-              </div>
-
-              {leads.length > 0 && (
-                <div className="grid sm:grid-cols-2 gap-3">
-                  {leads.map((lead, i) => (
-                    <LeadCard
-                      key={i}
-                      lead={lead}
-                      onAdd={handleAddLead}
-                    />
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
-        </div>
-
-        {/* ── CRM Dashboard ────────────────────────────────────────────────── */}
-        <div>
-          <div className="flex items-center gap-2.5 mb-4">
-            <div className="w-6 h-6 bg-violet-600/30 rounded-lg flex items-center justify-center">
-              <Briefcase size={13} className="text-violet-400" />
-            </div>
-            <h2 className="text-base font-semibold text-white">
-              Application CRM
-            </h2>
-            <span className="text-xs text-zinc-500">
-              Track · Follow-up · Analyze
-            </span>
           </div>
-          <CRMDashboard
-            key={crmKey}
-            resumeText={resumeText}
-            apiKey={apiKey}
-          />
-        </div>
-      </main>
+        </header>
 
-      {/* Footer */}
-      <footer className="border-t border-zinc-800/40 mt-16 py-6 text-center text-xs text-zinc-600">
-        <p>
-          Job Outreach Agent · Built with Claude AI · All data stored locally
-          in your browser · No tracking
-        </p>
-      </footer>
+        <main className="flex-1 overflow-y-auto p-6">
+          {activeTab === "overview" && (
+            <OverviewTab
+              dashboard={dashboard}
+              gmailUser={gmailUser}
+              appPassword={appPassword}
+              onNavigate={tab => {
+                if (tab === "applications") setActiveTab("jobs");
+                else setActiveTab(tab);
+              }}
+              onAnalyzeReply={handleAnalyzeReply}
+              onCheckInbox={handleCheckInbox}
+            />
+          )}
+
+          {activeTab === "jobs" && (
+            <ApplicationsTab
+              apps={jobApps}
+              {...commonAppTabProps}
+              onNew={() => { setNewFormType("job"); setNewFormOpen(true); }}
+            />
+          )}
+
+          {activeTab === "internships" && (
+            <ApplicationsTab
+              apps={internApps}
+              {...commonAppTabProps}
+              onNew={() => { setNewFormType("internship"); setNewFormOpen(true); }}
+            />
+          )}
+
+          {activeTab === "followups" && (
+            <FollowUpsTab
+              apps={apps}
+              onGenerate={handleGenerateFollowUpById}
+              onStatusChange={handleStatusChange}
+            />
+          )}
+
+          {activeTab === "find-jobs" && (
+            <SearchTab
+              resumeText={resumeText}
+              apiKey={apiKey}
+              tavilyKey={tavilyKey}
+              jobType="fulltime"
+              seenCompanies={seenCompanies}
+              onLeadAdded={lead => handleLeadAdded(lead, "job")}
+              onShowToast={showToast}
+            />
+          )}
+
+          {activeTab === "find-internships" && (
+            <SearchTab
+              resumeText={resumeText}
+              apiKey={apiKey}
+              tavilyKey={tavilyKey}
+              jobType="internship"
+              seenCompanies={seenCompanies}
+              onLeadAdded={lead => handleLeadAdded(lead, "internship")}
+              onShowToast={showToast}
+            />
+          )}
+
+          {activeTab === "projects" && (
+            <ProjectsTab
+              resumeText={resumeText}
+              resumeBase64={resumeBase64}
+              resumeFilename={resumeFilename}
+              apiKey={apiKey}
+              tavilyKey={tavilyKey}
+              gmailUser={gmailUser}
+              appPassword={appPassword}
+              onShowToast={showToast}
+            />
+          )}
+
+          {activeTab === "project-tracker" && (
+            <ProjectTrackerTab
+              onNavigateToProjects={() => setActiveTab("projects")}
+            />
+          )}
+
+          {activeTab === "settings" && (
+            <SettingsTab
+              resumeFilename={resumeFilename}
+              resumeChars={resumeChars}
+              resumeText={resumeText}
+              apiKey={apiKey}
+              gmailUser={gmailUser}
+              appPassword={appPassword}
+              tavilyKey={tavilyKey}
+              parsing={parsing}
+              onResumeUpload={handleResumeUpload}
+              onResumeTextChange={t => { setResumeText(t); setResumeChars(t.length); setResumeFilename(t ? "manual-paste" : ""); }}
+              onApiKeyChange={setApiKey}
+              onGmailUserChange={setGmailUser}
+              onAppPasswordChange={setAppPassword}
+              onTavilyKeyChange={setTavilyKey}
+            />
+          )}
+        </main>
+      </div>
+
+      <NewApplicationForm
+        open={newFormOpen}
+        onClose={() => setNewFormOpen(false)}
+        onGenerate={handleAIGenerate}
+        onManual={handleManualAdd}
+        resumeText={resumeText}
+        apiKey={apiKey}
+      />
     </div>
   );
 }
